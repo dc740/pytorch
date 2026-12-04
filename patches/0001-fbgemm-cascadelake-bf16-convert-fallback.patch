@@ -1,0 +1,33 @@
+diff --git a/third_party/fbgemm/src/QuantUtilsAvx512.cc b/third_party/fbgemm/src/QuantUtilsAvx512.cc
+index 63556ce..2e4b6ae 100644
+--- a/third_party/fbgemm/src/QuantUtilsAvx512.cc
++++ b/third_party/fbgemm/src/QuantUtilsAvx512.cc
+@@ -423,9 +423,28 @@ void Fused8BitRowwiseQuantizedSBFloatToBfloat16Avx512(
+       __m256 in_v = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+           _mm_loadl_epi64(reinterpret_cast<const __m128i*>(input_row + col))));
+       __m256 dequantzed_v = _mm256_fmadd_ps(in_v, scale_v, bias_v);
++#if defined(__AVX512BF16__) && defined(__AVX512VL__)
+       _mm_storeu_si128(
+           reinterpret_cast<__m128i*>(output_row + col),
+           (__m128i)(_mm256_cvtneps_pbh(dequantzed_v)));
++#elif defined(__AVX512VL__) && defined(__AVX512BW__)
++      // Cascade Lake has AVX512VL but not AVX512BF16. Match the scalar
++      // cpu_float2bfloat16 rounding path without emitting BF16 instructions.
++      const __m256i bf16_bits = _mm256_srli_epi32(
++          _mm256_add_epi32(
++              _mm256_castps_si256(dequantzed_v),
++              _mm256_set1_epi32(1 << 15)),
++          16);
++      _mm_storeu_si128(
++          reinterpret_cast<__m128i*>(output_row + col),
++          _mm256_cvtepi32_epi16(bf16_bits));
++#else
++      alignas(32) float dequantized_scalar[VLEN];
++      _mm256_store_ps(dequantized_scalar, dequantzed_v);
++      for (int v = 0; v < VLEN; ++v) {
++        output_row[col + v] = cpu_float2bfloat16(dequantized_scalar[v]);
++      }
++#endif
+     }
+ 
+     for (; col < output_columns; ++col) {
