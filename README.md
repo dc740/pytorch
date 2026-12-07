@@ -1,3 +1,151 @@
+<!-- pytorch-pascal-fork-branch-doc:start -->
+# Pascal PyTorch fork — branch `pascal-sm61`
+
+**Purpose.** Build base for the PyTorch CUDA wheels that the Pascal vLLM fork
+([dc740/vllm](https://github.com/dc740/vllm), production branch
+`qwen4-pp3-production`) runs on. No upstream torch 2.15 binary can execute on
+pre-Volta NVIDIA hardware: the binary build matrix in this tree targets CUDA
+13.0/13.2/13.4 only, and CUDA 13 removed Maxwell/Pascal/Volta device support
+entirely. CUDA 12.9 is the final CUDA line that still accepts sm61, so the wheel
+must be compiled from source — and this branch carries the source changes that
+build requires.
+
+**Fork point.** This is a release-based fork, not a stale snapshot of main:
+upstream `release/2.15` (the torch 2.15.0 release line) plus exactly three fork
+commits. It sits within one CI-only commit of the release branch tip. The large
+behind-count against upstream `main` is the divergence of the release branch
+itself, not missing maintenance on the fork.
+
+Validated build/target context for this fork is CUDA 12.9.1, cuDNN 9.10.2,
+Python 3.12, and Tesla P40 (Pascal, sm61) hardware. Pascal targets must be
+requested explicitly (`TORCH_CUDA_ARCH_LIST=6.1`). cuDNN 9.11 removed
+Maxwell/Pascal/Volta support, so cuDNN is capped at the 9.10.2 line; verify
+`torch.backends.cudnn.version() <= 91020` on any deployment.
+
+## What this branch changes
+
+The entire delta over upstream `release/2.15` is four files — two patch files
+under `patches/`, the fbgemm submodule pin, and its `.gitmodules` URL:
+
+- `patches/0001-fbgemm-cascadelake-bf16-convert-fallback.patch` — fbgemm's
+  `Fused8BitRowwiseQuantizedSBFloatToBfloat16Avx512` emits `_mm256_cvtneps_pbh`
+  unconditionally. That intrinsic requires AVX512-BF16, which is absent on
+  Cascade Lake build hosts even though AVX512F/DQ/CD/BW/VL and AVX512-VNNI are
+  present, so the file does not compile with `-march=cascadelake`. The patch
+  keeps the hardware conversion when AVX512-BF16 is compiled in, adds an
+  AVX512VL rounding path matching `cpu_float2bfloat16` otherwise, and retains a
+  scalar fallback for compilers without AVX512VL.
+- `patches/0002-nccl-half-opsum-fallback.patch` — PyTorch compiles CUDA
+  translation units with `__CUDA_NO_HALF_OPERATORS__`, so the generic
+  `OpSum<half>` in NCCL device code, which uses plain `operator+`, fails to
+  compile. On sm61 the reducePack path is already the scalar fallback, so the
+  specialization converts both operands to fp32, adds, and converts back,
+  keeping half as storage only.
+- `.gitmodules` and `third_party/fbgemm` — the fbgemm submodule points at
+  [dc740/fbgemm](https://github.com/dc740/fbgemm) branch `pascal-sm61`, which
+  carries the patch-0001 change as a real commit on top of the upstream pin. A
+  recursive clone is therefore already fixed; the patch file is the same change
+  in applicable form.
+
+No cmake arch-list changes are needed or present: upstream 2.15 still accepts
+`TORCH_CUDA_ARCH_LIST=6.1` and still supports CUDA 12.x toolchains. Nothing else
+in the tree is modified.
+
+## Why the NCCL fix is a patch file
+
+NCCL is not a git submodule in this tree: `cmake/PreBuildSteps.cmake` clones the
+pinned upstream tag (v2.30.7-1) into `third_party/nccl` at configure time when
+the directory is missing, so the fix cannot be committed here directly. The
+supported build path is to pre-clone
+[dc740/nccl](https://github.com/dc740/nccl) branch `pascal-sm61` — upstream
+v2.30.7-1 plus exactly this half-OpSum commit — into `third_party/nccl` before
+configuring; cmake skips its own clone when the directory exists. The
+alternative is to let cmake clone upstream NCCL and then run
+`git apply patches/0002-nccl-half-opsum-fallback.patch` inside
+`third_party/nccl` before compiling.
+
+## Building the wheel
+
+The validated production build runs in a CUDA 12.9.1 devel container on Ubuntu
+24.04 with Python 3.12, OpenBLAS, and cuDNN pinned to 9.10.2.x (the newest cuDNN
+that still supports sm61). Host compilation targets the build machine
+explicitly — the validated host is Cascade Lake, which has AVX512-VNNI but not
+AVX512-BF16, so `-march=cascadelake` rather than any icelake/skylake-avx512
+profile:
+
+```bash
+export TORCH_CUDA_ARCH_LIST=6.1        # no +PTX: target cards are known, keeps the binary small
+export PYTORCH_BUILD_VERSION=2.15.0
+export CMAKE_BUILD_TYPE=Release
+
+export USE_CUDA=1 USE_CUDNN=1
+export USE_FLASH_ATTENTION=0           # flash attention requires sm80+; do not compile dead kernels
+export USE_MEM_EFF_ATTENTION=1         # upstream allows it on sm50-sm121 for fp16/fp32
+export USE_CUSPARSELT=0 USE_CUDSS=0 USE_CUFILE=0 USE_MAGMA=0
+export USE_NCCL=1 USE_DISTRIBUTED=1    # bundled NCCL built for exactly sm_61
+export USE_KINETO=0
+export BLAS=OpenBLAS USE_MKLDNN=1 USE_OPENMP=1
+export BUILD_TEST=0 INSTALL_TEST=0
+export CFLAGS="-O3 -march=cascadelake -mtune=cascadelake -fno-plt -pipe"
+export CXXFLAGS="$CFLAGS"
+export TORCH_NVCC_FLAGS="-Xfatbin -compress-all -Wno-deprecated-gpu-targets"
+
+git clone --branch pascal-sm61 --recurse-submodules https://github.com/dc740/pytorch
+cd pytorch
+git clone --depth 1 --branch pascal-sm61 https://github.com/dc740/nccl third_party/nccl
+pip install -r requirements-build.txt
+python -m build --wheel --no-isolation
+```
+
+Post-build validation used by the production pipeline:
+
+```python
+import torch
+assert torch.version.cuda.startswith("12.9")
+assert "sm_61" in torch.cuda.get_arch_list()
+assert torch.backends.cudnn.version() <= 91020
+```
+
+plus a conv2d smoke test on real Pascal hardware. The validated artifacts are
+`torch-2.15.0-cp312-cp312-linux_x86_64` and `torchvision-0.29.2` wheels.
+
+## torchvision
+
+torchvision needs no source fork, which is why no dc740/vision repository
+exists: upstream `pytorch/vision` tag `v0.29.2` builds unmodified against this
+torch with `FORCE_CUDA=1 TORCH_CUDA_ARCH_LIST=6.1` and the same host flags.
+
+## Relationship to the vllm fork
+
+These wheels are the torch foundation of the Pascal vLLM stack. The dc740/vllm
+branches — production entry point `qwen4-pp3-production` — are built in the same
+CUDA 12.9.1 environment against this torch and add the sm61 kernel layer on top:
+the `_pascal_C` extension, legacy paged attention, dp4a int8 GEMM/GEMV kernels,
+and the hybrid-model decode paths documented in that repository. Runtime images
+install torch and torchvision first and assert the sm61/cuDNN constraints above
+before installing vLLM.
+
+## Limitations
+
+- The wheel targets sm61 only and carries no PTX. It does not load on non-Pascal
+  GPUs and does not benefit from forward-compatibility JIT.
+- Flash attention is impossible on Pascal hardware (sm80 minimum); SDPA on this
+  build means the memory-efficient and math backends. Features whose fast paths
+  require flash attention, FP8, or cuSPARSELt (sm80+) are not available.
+- cuDNN is frozen at 9.10.x and CUDA at 12.9.x. Newer cuDNN/CUDA releases cannot
+  be used with Pascal at all, so this ceiling is structural, not a pending
+  upgrade.
+- MAGMA, cuDSS, cuFile, and the Kineto profiler are compiled out.
+- NCCL half-precision reductions use fp32 arithmetic for the accumulate. This
+  matches the scalar path sm61 already takes in NCCL, so there is no additional
+  hardware-specific penalty, but it is not a vectorized half reduction.
+- The fork tracks the 2.15 release line only. Upstream `main` development after
+  the release branch point is out of scope by construction.
+
+The upstream PyTorch README continues below this fork-specific section.
+
+<!-- pytorch-pascal-fork-branch-doc:end -->
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/pytorch/pytorch/raw/main/docs/source/_static/img/pytorch-logo-light.png" />
   <source media="(prefers-color-scheme: light)" srcset="https://github.com/pytorch/pytorch/raw/main/docs/source/_static/img/pytorch-logo-dark.png" />
