@@ -11,10 +11,13 @@ must be compiled from source — and this branch carries the source changes that
 build requires.
 
 **Fork point.** This is a release-based fork, not a stale snapshot of main:
-upstream `release/2.15` (the torch 2.15.0 release line) plus exactly three fork
-commits. It sits within one CI-only commit of the release branch tip. The large
-behind-count against upstream `main` is the divergence of the release branch
-itself, not missing maintenance on the fork.
+the code delta over upstream `release/2.15` (the torch 2.15.0 release line) is
+exactly three fork commits; README updates are documentation-only and
+additional. The branch sits within one CI-only commit of the release branch
+tip. The large behind-count against upstream `main` is the divergence of the
+release branch itself, not missing maintenance on the fork. GitHub's
+ahead/behind badge is expected to show that large and growing count because
+release branches are frozen feature lines while upstream `main` keeps moving.
 
 Validated build/target context for this fork is CUDA 12.9.1, cuDNN 9.10.2,
 Python 3.12, and Tesla P40 (Pascal, sm61) hardware. Pascal targets must be
